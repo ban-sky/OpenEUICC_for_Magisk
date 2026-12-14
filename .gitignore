@@ -1,5 +1,6 @@
 # Build output
 /out/
+.cache/
 openeuicc/keystore.properties
 openeuicc/local.properties
 

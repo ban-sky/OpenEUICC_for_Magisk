@@ -13,6 +13,8 @@
 #   OPENEUICC_VERSION_CODE  version code, default 802 + commit count
 #   OPENEUICC_KEYSTORE_PROPS  path to keystore.properties (must be absolute or
 #                             relative to the repository root)
+#   META_HYBRID_MOUNT_ZIP   path to a local meta-hybrid_mount release zip
+#                           (optional; otherwise downloaded and pinned to 6.2.6)
 #   OUTPUT_DIR              output directory, default "out"
 
 set -euo pipefail
@@ -63,19 +65,36 @@ mkdir -p "$OUT"
 MODULE_OUT="$OUT/module"
 
 cp -a "$MODULE_SRC/." "$MODULE_OUT/"
-rm -f "$MODULE_OUT/system/priv-app/OpenEUICC/.gitkeep"
-mkdir -p "$MODULE_OUT/system/priv-app/OpenEUICC" "$MODULE_OUT/system/system_ext/priv-app/OpenEUICC"
-install -m 0644 "$PRIV_APK" "$MODULE_OUT/system/priv-app/OpenEUICC/OpenEUICC.apk"
-# Second copy: KernelSU setups differ in which partitions they overlay, so ship
-# the APK in /system_ext too. The package manager keeps the /system copy and
-# ignores the duplicate if both are visible, and falls back to this one when
-# /system is not overlaid.
-install -m 0644 "$PRIV_APK" "$MODULE_OUT/system/system_ext/priv-app/OpenEUICC/OpenEUICC.apk"
-install -m 0644 "$SRC/privapp_whitelist_im.angry.openeuicc.xml" \
-    "$MODULE_OUT/system/etc/permissions/privapp_whitelist_im.angry.openeuicc.xml"
+# Single install location: /system_ext only. Drop anything a stale unpacked
+# tree might still carry from older dual-copy layouts.
+rm -rf "$MODULE_OUT/system/priv-app" "$MODULE_OUT/system/etc/permissions"
+mkdir -p "$MODULE_OUT/system/system_ext/priv-app/OpenEUICC" \
+         "$MODULE_OUT/system/system_ext/etc/permissions"
+install -m 0644 "$PRIV_APK" \
+    "$MODULE_OUT/system/system_ext/priv-app/OpenEUICC/OpenEUICC.apk"
 install -m 0644 "$SRC/privapp_whitelist_im.angry.openeuicc.xml" \
     "$MODULE_OUT/system/system_ext/etc/permissions/privapp_whitelist_im.angry.openeuicc.xml"
-chmod 0755 "$MODULE_OUT/service.sh" "$MODULE_OUT/uninstall.sh" "$MODULE_OUT/post-fs-data.sh"
+
+# Bundle the meta-hybrid_mount metamodule so service.sh can install it offline
+# when /system_ext is not mounted. Pinned release + SHA-256.
+META_ZIP="${META_HYBRID_MOUNT_ZIP:-}"
+if [ -z "$META_ZIP" ]; then
+    META_ZIP="$ROOT/.cache/meta-hybrid_mount-6.2.6.zip"
+    if [ ! -f "$META_ZIP" ]; then
+        mkdir -p "$(dirname "$META_ZIP")"
+        echo "==> Downloading meta-hybrid_mount 6.2.6"
+        curl -fsSL -o "$META_ZIP" \
+            "https://github.com/Hybrid-Mount/meta-hybrid_mount/releases/download/v6.2.6/Hybrid-Mount-6.2.6-2168.zip" \
+            || die "failed to download meta-hybrid_mount"
+    fi
+fi
+[ -f "$META_ZIP" ] || die "meta-hybrid_mount zip not found at $META_ZIP"
+META_SHA="$(sha256sum "$META_ZIP" | cut -d' ' -f1)"
+[ "$META_SHA" = "c2c91d098bf8f502ba9429b41dbb8b93e1e3685452d78fda204f837e2b2a7172" ] \
+    || die "meta-hybrid_mount checksum mismatch: $META_SHA"
+install -m 0644 "$META_ZIP" "$MODULE_OUT/meta-hybrid_mount.zip"
+
+chmod 0755 "$MODULE_OUT/service.sh" "$MODULE_OUT/uninstall.sh"
 rm -f "$MODULE_OUT/module.prop.template"
 
 sed -e "s|@VERSION@|$DISPLAY_VERSION|g" \

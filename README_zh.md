@@ -9,10 +9,10 @@ eSIM LPA 实现）打包成 Magisk / KernelSU / APatch 模块，并修复了安�
 固定在提交 `9a537a25163c5159899260fb6191a5da35a692bd`（也就是发布 `3(802)` 时使用的那个提交），
 只做了少量针对性修改。
 
-* **OpenEUICC**（`im.angry.openeuicc`）——特权版，作为系统应用**同时**安装在
-  `/system/priv-app/OpenEUICC/` 与 `/system_ext/priv-app/OpenEUICC/`。KernelSU 的各种挂载
-  实现覆盖的分区不同，两份都放可以提高成功率；两份同时可见时包管理器以 `/system` 那份为准，
-  另一份会被忽略，不会冲突。
+* **OpenEUICC**（`im.angry.openeuicc`）——特权版，作为系统应用安装在
+  `/system_ext/priv-app/OpenEUICC/`（模块里只有这一份 APK，白名单在
+  `/system_ext/etc/permissions/`）。如果开机后发现 `/system_ext` 没有被挂载，模块会自动安装
+  随包附带的 `meta-hybrid_mount` 元模块来修复挂载。
 * **EasyEUICC**（`im.angry.easyeuicc`）——非特权版，普通用户应用，作为独立 APK 附带在 release 里。
 
 ## 闪退的原因
@@ -38,8 +38,8 @@ OpenEUICC 是**特权应用**，它会调用 `TelephonyManager.uiccCardsInfo`，
 才能拿到这个权限。
 
 在安卓 16（以及新版 KernelSU / Magisk 的某些挂载模式）下，模块经常在包管理器扫描时还没有
-被挂载，特权 APK 根本不可见（旧版本放在 `/system_ext`，很多 KernelSU 挂载实现压根不覆盖这个
-分区，所以现在改放 `/system/priv-app`）；与此同时，旧版模块安装时还会执行
+被挂载，`/system_ext/priv-app` 下的特权 APK 根本不可见（KernelSU 需要安装元模块才会执行模块
+挂载，否则模块内容不会出现在系统里）；与此同时，旧版模块安装时还会执行
 `pm install`，又往 `/data/app` 装了一份**同包名的非特权副本**。这份副本会盖住系统应用，
 于是应用以普通用户身份启动，而 `PrivilegedOpenEuiccApplication.onCreate()` 里没有做任何保护的
 `uiccCardsInfo` 调用直接抛出 `SecurityException`，进程在第一个界面出现前就被杀掉。
@@ -51,8 +51,8 @@ OpenEUICC 是**特权应用**，它会调用 `TelephonyManager.uiccCardsInfo`，
 | `openeuicc/app/src/main/java/im/angry/openeuicc/util/PrivilegedTelephonyCompat.kt` | `uiccCardsInfoCompat` 捕获 `SecurityException`，返回空列表，不再抛出。 |
 | `openeuicc/app/src/main/java/im/angry/openeuicc/PrivilegedOpenEuiccApplication.kt` | 非特权启动时跳过特权清理逻辑，并且不让异常逃出 `onCreate()`。 |
 | `openeuicc/app/src/main/java/im/angry/openeuicc/ui/PrivilegedMainActivity.kt` | 没有 `READ_PRIVILEGED_PHONE_STATE` 时弹出说明对话框（重启、修好模块挂载），而不是崩溃。 |
-| `magisk-module/customize.sh` | 不再执行 `pm install`（它正是非特权"影子副本"的来源）；APK 改放 `/system/priv-app`；顺带清掉旧版本留下的 `/data/app` 副本。 |
-| `magisk-module/service.sh` | 开机后自愈：发现系统 APK 已挂载但当前运行的仍是 `/data/app` 副本时，自动卸载该副本让系统应用生效；随后授予 `READ_PHONE_STATE` / `POST_NOTIFICATIONS`，并写开机日志 `/data/local/tmp/openeuicc-boot.log`。 |
+| `magisk-module/customize.sh` | 不再执行 `pm install`（它正是非特权"影子副本"的来源），也不删除已安装应用；模块只带一份 APK（`/system_ext/priv-app`）和一份白名单。 |
+| `magisk-module/service.sh` | 开机后检查 `/system_ext/priv-app/OpenEUICC/OpenEUICC.apk` 是否挂载：已挂载则清理会遮蔽系统应用的 `/data/app` 副本；未挂载则在 KernelSU 上调用 `ksud module install` 安装随包附带的 `meta-hybrid_mount` 元模块（装完需再重启一次），并安装一份普通应用兜底，保证应用不会消失；随后授予 `READ_PHONE_STATE` / `POST_NOTIFICATIONS`，结果写入 `/data/local/tmp/openeuicc-boot.log`。 |
 | `magisk-module/system/system_ext/etc/default-permissions/openeuicc.xml` | 首次开机自动授予运行时权限，作为第二重保险。 |
 | `openeuicc/app-common/.../core/EuiccDiagnostics.kt` 等 | 记录卡/端口/权限/通道打开失败原因，并在主菜单与"未检测到 eUICC"页面提供诊断对话框。 |
 | `openeuicc/buildSrc/.../Versioning.kt` + `build.sh` | 显式指定递增的 `versionCode`（内置源码没有上游 git 历史，算出来的版本号会远小于已发布的 `802`，反而会让系统继续保留旧的 `/data/app` 版本）。 |
@@ -73,36 +73,40 @@ OpenEUICC 是**特权应用**，它会调用 `TelephonyManager.uiccCardsInfo`，
 如果应用提示"不是特权应用"，说明模块没有被挂载。用 root shell 检查：
 
 ```sh
-ls -l /system/priv-app/OpenEUICC/OpenEUICC.apk
+ls -l /system_ext/priv-app/OpenEUICC/OpenEUICC.apk
 cat /data/local/tmp/openeuicc-boot.log
 ```
 
-文件不存在的话，换一种挂载方式（KernelSU Next 可以试不同的挂载模式，或者刷 `mountify` 模块），
-然后重启。部分机型上"重新刷一遍模块 + 重启两次"也有效。
+文件不存在的话，开机服务会自动在 KernelSU 上安装随包附带的 `meta-hybrid_mount` 元模块，
+装好后重启一次即可；也可以手动在 KernelSU 里刷入 `meta-hybrid_mount` 的 release。
+KernelSU Next 还可以试不同的挂载模式，或者刷 `mountify` 模块。部分机型上
+"重新刷一遍模块 + 重启两次"也有效。
 
 ### 模块没挂载时会怎样
 
 模块绝不会让手机上没有应用：
 
-* 开机时 `post-fs-data.sh` 先把挂载状态写进 `/data/local/tmp/openeuicc-mount.log`；
 * 开机完成后 `service.sh` 做决定：
-  * 系统 APK 可见 → 删掉遗留的 `/data/app` 副本，让特权系统应用生效（必要时 `pm install-existing`）；
-  * 系统 APK 不可见（模块没挂载）→ 自动把同一个 APK 作为普通应用安装，至少能打开并在弹窗里说明
-    原因，而不是「装完模块应用不见了」；
+  * `/system_ext/priv-app/OpenEUICC/OpenEUICC.apk` 可见 → 删掉遗留的 `/data/app` 副本，
+    让特权系统应用生效（必要时 `pm install-existing`）；
+  * 不可见（模块没挂载）→ 若无其他元模块，在 KernelSU 上自动 `ksud module install`
+    随包附带的 `meta-hybrid_mount.zip`（下一次重启生效）；同时把同一个 APK 作为普通应用安装，
+    至少能打开并在弹窗里说明原因，而不是「装完模块应用不见了」；
   * 之后挂载修好，下一次开机会自动把普通应用副本清掉、切回系统应用。
 
 ### KernelSU 注意事项
 
-* 本模块把 APK 放在 `/system/priv-app`，这是所有 KernelSU 挂载实现（overlayfs、magic mount、
-  mountify、meta-overlayfs）都会覆盖的分区；`/system_ext` 在部分实现里不会被挂载。
+* 新版 KernelSU 需要安装元模块（metamodule）才会挂载模块内容；本模块在检测到 `/system_ext`
+  不可见且当前没有元模块时，会自动安装自带的 `meta-hybrid_mount`。
+* 同时只能激活一个元模块：如果已经装了 `mountify` 或其它元模块，本模块不会替换它，只在日志里
+  记录当前元模块。
 * KernelSU 管理器里不要把 OpenEUICC 加入"卸载模块"（umount）名单，否则该应用的挂载会被隐藏，
   应用就会退回普通应用身份。
 * 从旧模块（hzy132 的版本，或本模块 3.806/3.809）升级时，旧版 `pm install` 会在 `/data/app`
-  留一份副本。新版 `customize.sh` 会尽量删除它，删不掉时 `service.sh` 会在开机后重试——
-  升级后请重启一次，再打开应用。
-* 开机日志 `/data/local/tmp/openeuicc-boot.log` 里会记录：模块目录、系统 APK 是否为
-  `present`、`pm path` 指向哪里、自愈是否执行。诊断信息里也有对应的 `APK path`、
-  `System flags`、`File /system/priv-app/...` 等行。
+  留一份副本。新版会在开机后清理它——升级后请重启一次，再打开应用。
+* 开机日志 `/data/local/tmp/openeuicc-boot.log` 里会记录：模块目录、`/system_ext` 下 APK 是否为
+  `present`、`pm path` 指向哪里、当前元模块、自愈及元模块安装是否执行。诊断信息里也有对应的
+  `APK path`、`System flags`、`File /system_ext/priv-app/...` 等行。
 
 ## 看不到 eSIM / 无法查看 eSIM 信息
 
@@ -112,8 +116,9 @@ cat /data/local/tmp/openeuicc-boot.log
 * "未检测到 eUICC" 页面的 **显示诊断信息** 按钮。
 
 对话框里会列出系统报告的每张 UICC 卡、每个端口（是否 eUICC、是否可移除、是否支持 MEP）、
-每个权限的授予状态、应用实际运行的 APK 路径与系统标志、`/system/priv-app` 与 `/system_ext`
-下 APK 是否存在，以及打开逻辑通道失败的具体异常。点 **复制** 就能把整段内容贴到 issue 里。
+每个权限的授予状态、应用实际运行的 APK 路径与系统标志、`/system_ext/priv-app` 与旧版
+`/system/priv-app` 下 APK 是否存在，以及打开逻辑通道失败的具体异常。点 **复制** 就能把
+整段内容贴到 issue 里。
 
 根据这些信息，常见原因分三类：
 
@@ -135,7 +140,7 @@ ISD-R。这种情况请把诊断信息贴到 issue，并说明机型和系统版
 
 构建全部在 GitHub Actions 里完成：[`.github/workflows/build.yml`](.github/workflows/build.yml)
 会安装 JDK 17、Android SDK（`platforms;android-37.0`、`build-tools;37.0.0`、
-`ndk;26.1.10909125`），编译两个 APK 并打包模块。
+`ndk;26.1.10909125`），下载并校验 `meta-hybrid_mount` 6.2.6，编译两个 APK 并打包模块。
 
 在 *Actions → Build Magisk module → Run workflow* 手动触发，可填版本名和版本号
 （留空则用 `802 + 提交数`）；默认会创建 `v<版本>` 的 release，取消勾选 `create_release` 则只出

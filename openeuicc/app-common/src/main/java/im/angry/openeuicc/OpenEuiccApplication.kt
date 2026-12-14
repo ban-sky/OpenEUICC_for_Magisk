@@ -55,11 +55,12 @@ open class OpenEuiccApplication : Application() {
                 ((applicationInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
         )
         for (path in arrayOf(
-            "/system/priv-app/OpenEUICC/OpenEUICC.apk",
             "/system_ext/priv-app/OpenEUICC/OpenEUICC.apk",
+            "/system/priv-app/OpenEUICC/OpenEUICC.apk (legacy)",
         )) {
+            val file = path.substringBefore(" (legacy)")
             EuiccDiagnostics.record(
-                "File " + path + ": " + (if (java.io.File(path).exists()) "present" else "missing")
+                "File " + path + ": " + (if (java.io.File(file).exists()) "present" else "missing")
             )
         }
         for (permission in arrayOf(

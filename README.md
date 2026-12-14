@@ -11,9 +11,9 @@ and builds the vendored upstream source at commit `9a537a25163c5159899260fb6191a
 (the same commit that release `3(802)` was built from) with a small, focused patch.
 
 * **OpenEUICC** (`im.angry.openeuicc`) — the privileged build, installed as a system app in
-  **both** `/system/priv-app/OpenEUICC/` and `/system_ext/priv-app/OpenEUICC/`. KernelSU mount
-  implementations differ in which partitions they overlay, and shipping both raises the success
-  rate; when both are visible the package manager keeps the `/system` copy and ignores the other.
+  `/system_ext/priv-app/OpenEUICC/` (a single APK in the module, with its allowlist under
+  `/system_ext/etc/permissions/`). If `/system_ext` is not mounted after boot, the module
+  automatically installs the bundled `meta-hybrid_mount` metamodule to fix mounting.
 * **EasyEUICC** (`im.angry.easyeuicc`) — the unprivileged build, a normal user app, attached to
   each release as a separate APK.
 
@@ -40,9 +40,9 @@ OpenEUICC is a *privileged* app: it calls `TelephonyManager.uiccCardsInfo`, whic
 installed as a system app **and** listed in a `privapp-permissions` whitelist.
 
 On Android 16 (and with newer KernelSU / Magisk mount modes) the module often is not mounted at
-the time the package manager scans `/system` (older releases shipped the APK under `/system_ext`,
-which many KernelSU mount implementations never overlay), so the privileged APK is not visible. In
-addition, the module used to run `pm install` during installation, which created a second,
+the time the package manager scans `/system`, so the privileged APK under `/system_ext/priv-app`
+is not visible (KernelSU requires a metamodule to be installed before it mounts modules at all).
+In addition, the module used to run `pm install` during installation, which created a second,
 unprivileged copy of the same package in `/data/app`. That copy takes precedence over the system
 app, so the app ran as an ordinary user app, and `PrivilegedOpenEuiccApplication.onCreate()` —
 which queried `uiccCardsInfo` without any guard — threw `SecurityException` and killed the
@@ -55,8 +55,8 @@ process before the first activity appeared.
 | `openeuicc/app/src/main/java/im/angry/openeuicc/util/PrivilegedTelephonyCompat.kt` | `uiccCardsInfoCompat` catches `SecurityException` and returns an empty list instead of throwing. |
 | `openeuicc/app/src/main/java/im/angry/openeuicc/PrivilegedOpenEuiccApplication.kt` | Skips the privileged clean-up work when the app is not privileged, and never lets it escape `onCreate()`. |
 | `openeuicc/app/src/main/java/im/angry/openeuicc/ui/PrivilegedMainActivity.kt` | When started without `READ_PRIVILEGED_PHONE_STATE`, shows a dialog that explains why the app cannot work and what to do (reboot, fix the module mount) instead of crashing. |
-| `magisk-module/customize.sh` | No longer runs `pm install` (the source of the unprivileged shadow copy); removes a leftover `/data/app` copy from older versions. |
-| `magisk-module/service.sh` | Grants `READ_PHONE_STATE` / `POST_NOTIFICATIONS` after boot instead of during installation. |
+| `magisk-module/customize.sh` | No longer runs `pm install` (the source of the unprivileged shadow copy) and never uninstalls anything; the module ships a single APK under `/system_ext/priv-app` and a single allowlist. |
+| `magisk-module/service.sh` | After boot, checks whether `/system_ext/priv-app/OpenEUICC/OpenEUICC.apk` is mounted: if yes, removes the stale `/data/app` copy that would shadow it; if not, installs the bundled `meta-hybrid_mount` metamodule via `ksud module install` (KernelSU; reboot needed) and installs a normal-app fallback so the app is never missing; then grants `READ_PHONE_STATE` / `POST_NOTIFICATIONS` and writes `/data/local/tmp/openeuicc-boot.log`. |
 | `magisk-module/system/system_ext/etc/default-permissions/openeuicc.xml` | Grants the runtime permissions on first boot as a second safety net. |
 | `openeuicc/app-common/src/main/java/im/angry/openeuicc/core/EuiccDiagnostics.kt` and friends | Records cards, ports, permission state and channel-open exceptions, and shows them from the overflow menu and the "no eUICC" screen. |
 | `openeuicc/buildSrc/.../Versioning.kt` + `build.sh` | Pins an explicit, increasing `versionCode` (the vendored tree has no upstream git history, so the derived code would have been far below the previously published `802`). |
@@ -79,40 +79,45 @@ If the app reports that it is not privileged, the module was not mounted. Check 
 shell:
 
 ```sh
-ls -l /system/priv-app/OpenEUICC/OpenEUICC.apk
+ls -l /system_ext/priv-app/OpenEUICC/OpenEUICC.apk
 cat /data/local/tmp/openeuicc-boot.log
 ```
 
-If the file is missing, change the way your root manager mounts modules (for KernelSU Next,
-different mount modes or the `mountify` module are known to help) and reboot. Re-flashing the
-module and rebooting twice also helps on some devices.
+If the file is missing, the boot service automatically installs the bundled `meta-hybrid_mount`
+metamodule on KernelSU; reboot once after it installs. You can also flash the `meta-hybrid_mount`
+release manually from KernelSU. Different mount modes of KernelSU Next or the `mountify` module
+are known to help as well. Re-flashing the module and rebooting twice also helps on some devices.
 
 ### What happens when the module is not mounted
 
 The module never leaves the phone without an app:
 
-* at boot, `post-fs-data.sh` records the mount state in `/data/local/tmp/openeuicc-mount.log`;
 * after boot, `service.sh` decides:
-  * system APK visible → remove a leftover `/data/app` copy so the privileged system app wins
-    (`pm install-existing` if needed);
-  * system APK missing (module not mounted) → install the same APK as a normal app, so the app still
-    opens and explains the problem instead of disappearing;
-  * once the mount is fixed, the next boot removes the ordinary copy and switches back to the system
-    app.
+  * `/system_ext/priv-app/OpenEUICC/OpenEUICC.apk` visible → remove a leftover `/data/app` copy so
+    the privileged system app wins (`pm install-existing` if needed);
+  * missing (module not mounted) → if no metamodule is active, install the bundled
+    `meta-hybrid_mount.zip` on KernelSU via `ksud module install` (takes effect on the next
+    reboot); also install the same APK as a normal app, so the app still opens and explains the
+    problem instead of disappearing;
+  * once the mount is fixed, the next boot removes the ordinary copy and switches back to the
+    system app.
 
 ### KernelSU notes
 
-* The APK now lives in `/system/priv-app`, the one partition every KernelSU mount implementation
-  (overlayfs, magic mount, mountify, meta-overlayfs) overlays. `/system_ext` is not covered by all
-  of them.
+* Newer KernelSU only mounts module contents when a metamodule is installed; when `/system_ext`
+  is not visible and no metamodule is active, this module automatically installs its bundled
+  `meta-hybrid_mount`.
+* Only one metamodule can be active at a time: if `mountify` or another metamodule is already
+  installed, the module leaves it alone and only logs which one is active.
 * Do not add OpenEUICC to KernelSU's per-app "umount modules" list — that hides this module's
   mount from the app and it falls back to an unprivileged identity.
 * When upgrading from the old module (hzy132's, or this module's 3.806/3.809), the previous
-  `pm install` may have left a copy in `/data/app`. `customize.sh` removes it when it can, and
-  `service.sh` retries on boot — reboot once after upgrading, then open the app.
-* `/data/local/tmp/openeuicc-boot.log` records the module directory, whether the system APK is
-  present, what `pm path` points at, and whether the self-heal ran. The diagnostics dialog shows
-  the matching `APK path`, `System flags` and `File /system/priv-app/...` lines.
+  `pm install` may have left a copy in `/data/app`. The new module cleans it up after boot —
+  reboot once after upgrading, then open the app.
+* `/data/local/tmp/openeuicc-boot.log` records the module directory, whether the APK under
+  `/system_ext` is present, what `pm path` points at, the active metamodule, and whether the
+  self-heal / metamodule install ran. The diagnostics dialog shows the matching `APK path`,
+  `System flags` and `File /system_ext/priv-app/...` lines.
 
 ## "No eUICC detected" / cannot see eSIM information
 
@@ -124,9 +129,9 @@ first:
 
 The dialog lists every UICC card and port reported by the system (is it an eUICC, is it
 removable, does it support MEP), the state of each relevant permission, the APK the app actually
-runs from together with its system flags, whether the APK exists under `/system/priv-app` and
-`/system_ext`, and the exact exception that prevented a logical channel from being opened. **Copy** puts the whole dump on the
-clipboard so it can be pasted into an issue.
+runs from together with its system flags, whether the APK exists under `/system_ext/priv-app`
+and the legacy `/system/priv-app`, and the exact exception that prevented a logical channel from
+being opened. **Copy** puts the whole dump on the clipboard so it can be pasted into an issue.
 
 The usual causes fall into three groups:
 
@@ -149,7 +154,8 @@ together with the device model and OS build.
 
 Everything happens in GitHub Actions: [`.github/workflows/build.yml`](.github/workflows/build.yml)
 installs JDK 17, the Android SDK (`platforms;android-37.0`, `build-tools;37.0.0`,
-`ndk;26.1.10909125`), builds both APKs and packages the module.
+`ndk;26.1.10909125`), downloads and verifies `meta-hybrid_mount` 6.2.6, builds both APKs and
+packages the module.
 
 Trigger it from *Actions → Build Magisk module → Run workflow*. The inputs are the version name
 and version code (empty = `802 + commit count`); a release `v<version>` is created unless

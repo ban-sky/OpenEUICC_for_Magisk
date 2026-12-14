@@ -155,7 +155,7 @@ jobs:
         run: |
           set -euxo pipefail
           BT="$ANDROID_HOME/build-tools/37.0.0"
-          APK="$PWD/out/module/system/priv-app/OpenEUICC/OpenEUICC.apk"
+          APK="$PWD/out/module/system/system_ext/priv-app/OpenEUICC/OpenEUICC.apk"
 
           "$BT/apksigner" verify --print-certs "$APK"
           "$BT/apksigner" verify out/EasyEUICC-*.apk
@@ -184,6 +184,22 @@ jobs:
             || { echo "::error::customize.sh must not run pm install"; exit 1; }
           ! unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'module.prop.template' \
             || { echo "::error::module.prop.template leaked into the module"; exit 1; }
+
+          # Single install location: exactly one OpenEUICC.apk in the module,
+          # under system/system_ext/priv-app, plus a single privapp allowlist.
+          APK_COUNT="$(unzip -l out/OpenEUICC-Magisk_module.zip | grep -c 'OpenEUICC\.apk$' || true)"
+          [ "$APK_COUNT" -eq 1 ] \
+            || { echo "::error::expected exactly one OpenEUICC.apk in the module, found $APK_COUNT"; exit 1; }
+          ! unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'system/priv-app/' \
+            || { echo "::error::stale system/priv-app copy leaked into the module"; exit 1; }
+          ! unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'system/etc/permissions/' \
+            || { echo "::error::stale system/etc/permissions whitelist leaked into the module"; exit 1; }
+          unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'system/system_ext/priv-app/OpenEUICC/OpenEUICC.apk' \
+            || { echo "::error::privileged APK missing from system_ext/priv-app"; exit 1; }
+          unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'meta-hybrid_mount.zip' \
+            || { echo "::error::bundled meta-hybrid_mount zip missing"; exit 1; }
+          ! unzip -l out/OpenEUICC-Magisk_module.zip | grep -q 'post-fs-data.sh' \
+            || { echo "::error::stale post-fs-data.sh leaked into the module"; exit 1; }
 
           unzip -l out/OpenEUICC-Magisk_module.zip
           "$BT/aapt2" dump badging out/EasyEUICC-*.apk | head -n 3
@@ -217,12 +233,17 @@ jobs:
           - The module no longer runs `pm install` in `customize.sh`. That created an unprivileged copy in `/data/app` which shadowed the privileged system app and was the root cause of the Android 16 crash.
           - Version code is pinned explicitly, so the system app is never "updated" by an older data app.
 
+          ### Module layout and mount handling
+          - The privileged APK ships once, in `/system_ext/priv-app/OpenEUICC/OpenEUICC.apk` (with a single allowlist in `/system_ext/etc/permissions/`). The old duplicate `/system/priv-app` copy is gone.
+          - `service.sh` checks after boot whether `/system_ext` was mounted. If not, it runs `ksud module install` on the bundled `meta-hybrid_mount` metamodule (KernelSU), logs the result to `/data/local/tmp/openeuicc-boot.log`, and installs the APK as a normal app as a fallback so the app is never missing. Reboot once after the metamodule is installed.
+          - Only one metamodule can be active: if another metamodule (e.g. mountify) is already installed, it is left untouched.
+
           ### Install
           1. Flash the zip in Magisk / KernelSU / APatch.
           2. Reboot.
           3. Open OpenEUICC.
 
-          If the app still says it is not privileged, your root manager did not mount the module: check that `/system/priv-app/OpenEUICC/OpenEUICC.apk` exists, and if not, change the mount mode (e.g. install mountify) and reboot.
+          If the app still says it is not privileged, the module was not mounted after boot: check `/data/local/tmp/openeuicc-boot.log`, and make sure no other metamodule conflicts (only one can be active).
           EOF
           )"
           if gh release view "$TAG" > /dev/null 2>&1; then
